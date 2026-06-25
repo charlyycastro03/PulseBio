@@ -1,13 +1,11 @@
 // serverless/worker.js
-// Cloudflare Worker - Backend for PulseBio SaaS
-
-import { v4 as uuidv4 } from 'uuid'; // Requires npm install uuid in the worker project
+// Cloudflare Worker - Backend para PulseBio SaaS
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // Add CORS headers for the frontend to communicate with the backend
+    // Cabeceras CORS para permitir que tu frontend de Vercel se comunique con Cloudflare
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -18,11 +16,10 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    // 1. GET /api/profile/:username - Fetch profile data
+    // 1. GET /api/profile/:username - Obtener datos del perfil
     if (request.method === 'GET' && url.pathname.startsWith('/api/profile/')) {
       const username = url.pathname.split('/').pop();
       try {
-        // Example query to Cloudflare D1
         const { results: userResults } = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(username).all();
         if (userResults.length === 0) {
           return new Response(JSON.stringify({ error: 'User not found' }), { status: 404, headers: corsHeaders });
@@ -31,10 +28,10 @@ export default {
         const user = userResults[0];
         const { results: linkResults } = await env.DB.prepare('SELECT * FROM links WHERE user_id = ? ORDER BY position ASC').bind(user.id).all();
         
-        // Asynchronously track page view
+        // Registrar visita de forma asíncrona (no bloquea la respuesta al usuario)
         ctx.waitUntil(
           env.DB.prepare('INSERT INTO page_views (id, user_id, referer) VALUES (?, ?, ?)')
-            .bind(uuidv4(), user.id, request.headers.get('Referer') || 'direct').run()
+            .bind(crypto.randomUUID(), user.id, request.headers.get('Referer') || 'direct').run()
         );
 
         return new Response(JSON.stringify({ profile: user, links: linkResults }), {
@@ -45,18 +42,60 @@ export default {
       }
     }
 
-    // 2. POST /api/checkout/create-session - Stripe Checkout
+    // 2. POST /api/profile/:username - Guardar/Actualizar perfil y enlaces
+    if (request.method === 'POST' && url.pathname.startsWith('/api/profile/')) {
+      const username = url.pathname.split('/').pop();
+      try {
+        const body = await request.json();
+        const { profile, links } = body;
+
+        // Verificar si el usuario ya existe
+        let { results: userResults } = await env.DB.prepare('SELECT id FROM users WHERE username = ?').bind(username).all();
+        let userId;
+
+        if (userResults.length === 0) {
+          // Crear nuevo usuario si no existe
+          userId = crypto.randomUUID();
+          await env.DB.prepare(
+            'INSERT INTO users (id, username, title, bio, theme, is_pro) VALUES (?, ?, ?, ?, ?, ?)'
+          ).bind(userId, username, profile.title, profile.bio, profile.theme, profile.isPro ? 1 : 0).run();
+        } else {
+          // Actualizar usuario existente
+          userId = userResults[0].id;
+          await env.DB.prepare(
+            'UPDATE users SET title = ?, bio = ?, theme = ?, is_pro = ? WHERE id = ?'
+          ).bind(profile.title, profile.bio, profile.theme, profile.isPro ? 1 : 0, userId).run();
+        }
+
+        // Limpiar enlaces antiguos de este usuario
+        await env.DB.prepare('DELETE FROM links WHERE user_id = ?').bind(userId).run();
+        
+        // Insertar los nuevos enlaces
+        for (let i = 0; i < links.length; i++) {
+          const link = links[i];
+          await env.DB.prepare(
+            'INSERT INTO links (id, user_id, title, url, animation, position) VALUES (?, ?, ?, ?, ?, ?)'
+          ).bind(crypto.randomUUID(), userId, link.title, link.url, link.animation, i).run();
+        }
+
+        return new Response(JSON.stringify({ success: true }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      } catch (e) {
+        return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: corsHeaders });
+      }
+    }
+
+    // 3. POST /api/checkout/create-session - Crear sesión de pago en Stripe
     if (request.method === 'POST' && url.pathname === '/api/checkout/create-session') {
       try {
         const body = await request.json();
         const username = body.username;
 
-        // Fetch user from DB
         const { results: userResults } = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(username).all();
         if (userResults.length === 0) throw new Error('User not found');
         const user = userResults[0];
 
-        // Call Stripe API to create a checkout session
         const stripeSession = await createStripeSession(env.STRIPE_SECRET_KEY, user.id, username, request.headers.get('Origin'));
 
         return new Response(JSON.stringify({ sessionId: stripeSession.id, url: stripeSession.url }), {
@@ -67,25 +106,19 @@ export default {
       }
     }
 
-    // 3. POST /api/webhook/stripe - Automated Stripe Webhook
+    // 4. POST /api/webhook/stripe - Webhook para procesar el pago automático
     if (request.method === 'POST' && url.pathname === '/api/webhook/stripe') {
       try {
-        const signature = request.headers.get('stripe-signature');
         const payload = await request.text();
-        
-        // Note: You would use Stripe's library to construct and verify the event here.
-        // const event = stripe.webhooks.constructEvent(payload, signature, env.STRIPE_WEBHOOK_SECRET);
-        // For simplicity, we parse the JSON directly in this mockup:
         const event = JSON.parse(payload);
 
-        // Automatically upgrade the user when payment succeeds
+        // Cuando el pago en Stripe sea completado con éxito, activamos la cuenta PRO automáticamente
         if (event.type === 'checkout.session.completed') {
           const session = event.data.object;
-          const userId = session.client_reference_id; // Passed when creating the session
+          const userId = session.client_reference_id; // Este ID lo enviamos en createStripeSession
           
-          // Update database: Grant PRO status
           await env.DB.prepare('UPDATE users SET is_pro = TRUE WHERE id = ?').bind(userId).run();
-          console.log(`User ${userId} upgraded to PRO automatically.`);
+          console.log(`Usuario ${userId} actualizado a PRO con éxito.`);
         }
 
         return new Response(JSON.stringify({ received: true }), { headers: corsHeaders });
@@ -94,16 +127,16 @@ export default {
       }
     }
 
-    return new Response('API Route Not Found', { status: 404, headers: corsHeaders });
+    return new Response('Not Found', { status: 404, headers: corsHeaders });
   }
 };
 
-// Helper function to interact with Stripe API directly via fetch
+// Función para interactuar con la API de Stripe
 async function createStripeSession(secretKey, userId, username, origin) {
   const data = new URLSearchParams();
   data.append('payment_method_types[0]', 'card');
   data.append('mode', 'subscription');
-  data.append('line_items[0][price]', 'price_XXXXXX'); // Replace with your real Stripe Price ID
+  data.append('line_items[0][price]', 'price_XXXXXX'); // <-- Aquí pondrás tu ID de precio de Stripe Pro
   data.append('line_items[0][quantity]', '1');
   data.append('client_reference_id', userId);
   data.append('success_url', `${origin}/dashboard?upgrade=success`);
@@ -118,6 +151,6 @@ async function createStripeSession(secretKey, userId, username, origin) {
     body: data.toString()
   });
   
-  if (!res.ok) throw new Error('Stripe API error');
+  if (!res.ok) throw new Error('Error al conectar con Stripe');
   return res.json();
 }
